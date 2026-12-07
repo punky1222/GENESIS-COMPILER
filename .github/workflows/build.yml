@@ -33,6 +33,7 @@ jobs:
           IN_TARGET: ${{ github.event.inputs.make_args }}
         run: |
           set -uo pipefail
+          set +e
           target="${IN_TARGET:-release}"
           [[ "$target" =~ ^[a-z]+$ ]] || { echo "::error::bad make_args"; exit 1; }
           versions="v2.11 v2.10 v2.00"
