@@ -12,16 +12,20 @@ on:
         description: 'Only build this folder (empty = auto-detect every SGDK project)'
         required: false
         default: ''
+      project_zip:
+        description: 'Only build the project inside this ZIP (empty = auto-detect)'
+        required: false
+        default: ''
       sgdk_version:
-        description: 'Force an SGDK version, e.g. v2.11 / v2.10 / v2.00 / v1.80 (empty = auto)'
+        description: 'Force an SGDK version, e.g. v2.11 / v2.10 / v2.00 (empty = try the list)'
         required: false
         default: ''
       make_args:
-        description: 'make target(s): release (default), debug, "clean release", asm'
+        description: 'make target(s): release (default), debug, "clean release"'
         required: false
         default: 'release'
       docker_image:
-        description: 'Use exactly this compiler image (skips the built-in list)'
+        description: 'Use exactly this compiler image (skips the version list)'
         required: false
         default: ''
       publish_release:
@@ -38,48 +42,51 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  SGDK_VERSIONS: 'v2.11 v2.10 v2.00 v1.90 v1.80 v1.70'
-  OFFICIAL_IMAGE: 'ghcr.io/stephane-d/sgdk:latest'
+  SGDK_VERSIONS: 'v2.11 v2.10 v2.00 v1.90 v1.80'
   MAX_VERSION_ATTEMPTS: '3'
 
 jobs:
-  detect:
-    name: Find SGDK projects
+  discover:
+    name: Discover SGDK projects
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       count: ${{ steps.find.outputs.count }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - name: Detect projects
+      - name: Find projects (folders and ZIP archives)
         id: find
         shell: bash
         env:
-          INPUT_PROJECT_DIR: ${{ github.event.inputs.project_dir }}
-          REPO_NAME: ${{ github.event.repository.name }}
+          IN_DIR: ${{ github.event.inputs.project_dir }}
+          IN_ZIP: ${{ github.event.inputs.project_zip }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, zipfile
+          import json, os, re, sys, tempfile, zipfile
+          from pathlib import PurePosixPath
 
-          SKIP = {'.git', '.github', 'node_modules', 'out', '_unzipped', 'dist',
-                  '__MACOSX', 'backups', 'tools', 'sample', 'samples'}
-          GENESIS = re.compile(rb'#\s*include\s*[<"]genesis\.h[>"]')
-          repo = os.environ.get('REPO_NAME') or 'game'
-          forced = os.environ.get('INPUT_PROJECT_DIR', '').strip().strip('/')
+          IN_DIR = os.environ.get("IN_DIR", "").strip().strip("/")
+          IN_ZIP = os.environ.get("IN_ZIP", "").strip().lstrip("./")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "repo").split("/")[-1]
 
-          def slug(s):
-              s = re.sub(r'[^A-Za-z0-9._-]+', '-', s).strip('-.')
-              return s or 'game'
+          SKIP = {".git", ".github", "out", "dist", "node_modules", "__MACOSX",
+                  "_sgdk_project", "backups", "backup", "tools", "sample", "samples"}
 
-          def dir_is_project(d):
-              src = os.path.join(d, 'src')
-              cs = [f for f in os.listdir(src) if f.endswith('.c')] if os.path.isdir(src) else []
-              cs += [f for f in os.listdir(d) if f.endswith('.c')]
-              if not cs:
+          def classify(read_dir):
+              """read_dir(rel) -> (subdirs, files) for rel path under the candidate."""
+              try:
+                  subdirs, files = read_dir("src")
+              except FileNotFoundError:
                   return False
-              for base in (src, os.path.join(d, 'inc'), d):
-                  if not os.path.isdir(base):
-                      continue
-                  for f in sorted(os.listdir(base))[:300
+              if not any(f.lower().endswith((".c", ".s", ".asm")) for f in files):
+                  return False
+              if not any(f.lower().endswith(".c") for f in files):
+                  return False
+              try:
+                  _, inc = read_dir("inc")
+                  if "genesis.h" in inc:
+                      return False
+              except FileNotFoundError:
