@@ -4,89 +4,79 @@ on:
   push:
     branches: [main, master]
     tags: ['v*']
-    paths-ignore: ['**.md', 'docs/**']
   pull_request:
   workflow_dispatch:
     inputs:
-      project_dir:
-        description: 'Only build this folder (empty = auto-detect every SGDK project)'
-        required: false
-        default: ''
-      project_zip:
-        description: 'Only build the project inside this ZIP (empty = auto-detect)'
-        required: false
-        default: ''
       sgdk_version:
-        description: 'Force an SGDK version, e.g. v2.11 / v2.10 / v2.00 (empty = try the list)'
+        description: 'Force one SGDK version, e.g. v2.11 (empty = try v2.11, v2.10, v2.00)'
         required: false
         default: ''
       make_args:
-        description: 'make target(s): release (default), debug, "clean release"'
+        description: 'make target: release or debug'
         required: false
         default: 'release'
-      docker_image:
-        description: 'Use exactly this compiler image (skips the version list)'
-        required: false
-        default: ''
-      publish_release:
-        description: 'Also publish the ROM(s) as a GitHub pre-release'
-        type: boolean
-        required: false
-        default: false
 
 permissions:
-  contents: read
-
-concurrency:
-  group: sgdk-build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
-env:
-  SGDK_VERSIONS: 'v2.11 v2.10 v2.00 v1.90 v1.80'
-  MAX_VERSION_ATTEMPTS: '3'
+  contents: write
 
 jobs:
-  discover:
-    name: Discover SGDK projects
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.find.outputs.matrix }}
-      count: ${{ steps.find.outputs.count }}
+    timeout-minutes: 60
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Find projects (folders and ZIP archives)
-        id: find
+      - name: Find and build every SGDK project
         shell: bash
         env:
-          IN_DIR: ${{ github.event.inputs.project_dir }}
-          IN_ZIP: ${{ github.event.inputs.project_zip }}
+          IN_VERSION: ${{ github.event.inputs.sgdk_version }}
+          IN_TARGET: ${{ github.event.inputs.make_args }}
         run: |
-          python3 - <<'PY'
-          import json, os, re, sys, tempfile, zipfile
-          from pathlib import PurePosixPath
+          set -uo pipefail
+          target="${IN_TARGET:-release}"
+          [[ "$target" =~ ^[a-z]+$ ]] || { echo "::error::bad make_args"; exit 1; }
+          versions="v2.11 v2.10 v2.00"
+          if [[ -n "${IN_VERSION:-}" ]]; then versions="$IN_VERSION"; fi
+          root="$PWD"; work="$RUNNER_TEMP/w"; mkdir -p "$work" "$root/dist"
 
-          IN_DIR = os.environ.get("IN_DIR", "").strip().strip("/")
-          IN_ZIP = os.environ.get("IN_ZIP", "").strip().lstrip("./")
-          REPO = os.environ.get("GITHUB_REPOSITORY", "repo").split("/")[-1]
+          find_projects() {
+            find "$1" -type d -name src -not -path '*/.git/*' -not -path '*/out/*' \
+              -not -path '*/tools/*' -not -path '*/backups/*' | sort | while read -r s; do
+              p="$(dirname "$s")"
+              ls "$p"/src/*.c >/dev/null 2>&1 || continue
+              [[ -f "$p/inc/genesis.h" ]] && continue
+              echo "$p"
+            done | awk 'BEGIN{l=""} l=="" || index($0, l"/")!=1 {print; l=$0}'
+          }
 
-          SKIP = {".git", ".github", "out", "dist", "node_modules", "__MACOSX",
-                  "_sgdk_project", "backups", "backup", "tools", "sample", "samples"}
+          projects="$(find_projects .)"
+          if [[ -z "$projects" ]]; then
+            i=0
+            while read -r z; do
+              i=$((i+1)); zd="$work/$(basename "${z%.*}")"; mkdir -p "$zd"
+              unzip -q -o "$z" -x '__MACOSX/*' -d "$zd"
+            done < <(find . -iname '*.zip' -not -path './.git/*' -not -path './dist/*' | sort)
+            projects="$(find_projects "$work")"
+          fi
+          [[ -n "$projects" ]] || { echo "::error::No SGDK project found (need src/*.c). Commit the project folder or a .zip of it."; exit 1; }
+          echo "Projects:"; echo "$projects"
 
-          def classify(read_dir):
-              """read_dir(rel) -> (subdirs, files) for rel path under the candidate."""
-              try:
-                  subdirs, files = read_dir("src")
-              except FileNotFoundError:
-                  return False
-              if not any(f.lower().endswith((".c", ".s", ".asm")) for f in files):
-                  return False
-              if not any(f.lower().endswith(".c") for f in files):
-                  return False
-              try:
-                  _, inc = read_dir("inc")
-                  if "genesis.h" in inc:
-                      return False
-              except FileNotFoundError:
+          failed=0; n=0
+          while read -r proj; do
+            n=$((n+1))
+            name="$(basename "$(realpath "$proj")")"
+            [[ "$name" == "." || "$name" == "w" ]] && name="game"
+            name="$(echo "$name" | tr -c 'A-Za-z0-9._\n-' '-')-$n"
+            b="$work/b$n"; rm -rf "$b"; mkdir -p "$b"
+            cp -a "$proj"/. "$b"/; rm -rf "$b/out" "$b/.git" "$b/.github"
+            log="$root/dist/$name.build.log"; : > "$log"; ok=""
+            for v in $versions; do
+              img="hldtux/docker-sgdk:$v"
+              echo "::group::$name with $img"
+              docker pull --platform linux/amd64 "$img" >>"$log" 2>&1 || { echo "pull failed: $img"; echo "::endgroup::"; continue; }
+              rm -rf "$b/out"; chmod -R a+rwX "$b"
+              docker run --rm --platform linux/amd64 -v "$b:/m68k" "$img" "$target" 2>&1 \
+                | sed -r 's/\x1B\[[0-9;]*[A-Za-z]//g' | tee -a "$log"
+              echo "::endgroup::"
+              if [[ -s "$b/out/rom.bin" ]]; then ok="$v"; break; fi
+              echo "::warning::$name failed
