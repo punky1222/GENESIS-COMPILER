@@ -61,6 +61,8 @@ jobs:
           [[ -n "$projects" ]] || { echo "::error::No SGDK project found (need src/*.c). Commit the project folder or a .zip of it."; exit 1; }
           echo "Projects:"; echo "$projects"
 
+          docker run --privileged --rm tonistiigi/binfmt --install arm64 >/dev/null 2>&1 || true
+
           failed=0; n=0
           while read -r proj; do
             n=$((n+1))
@@ -71,15 +73,19 @@ jobs:
             cp -a "$proj"/. "$b"/; rm -rf "$b/out" "$b/.git" "$b/.github"
             log="$root/dist/$name.build.log"; : > "$log"; ok=""
             for v in $versions; do
-              img="hldtux/docker-sgdk:$v"
-              echo "::group::$name with $img"
-              docker pull --platform linux/amd64 "$img" >>"$log" 2>&1 || { echo "pull failed: $img"; echo "::endgroup::"; continue; }
-              rm -rf "$b/out"; chmod -R a+rwX "$b"
-              docker run --rm --platform linux/amd64 -v "$b:/m68k" "$img" "$target" 2>&1 \
-                | sed -r 's/\x1B\[[0-9;]*[A-Za-z]//g' | tee -a "$log"
-              echo "::endgroup::"
-              if [[ -s "$b/out/rom.bin" ]]; then ok="$v"; break; fi
-              echo "::warning::$name failed with $img"
+              for plat in linux/amd64 linux/arm64; do
+                img="hldtux/docker-sgdk:$v"
+                echo "::group::$name with $img ($plat)"
+                if ! docker pull --platform "$plat" "$img" >>"$log" 2>&1; then
+                  echo "no $plat build of $img"; echo "::endgroup::"; continue
+                fi
+                rm -rf "$b/out"; chmod -R a+rwX "$b"
+                docker run --rm --platform "$plat" -v "$b:/m68k" "$img" "$target" 2>&1 \
+                  | sed -r 's/\x1B\[[0-9;]*[A-Za-z]//g' | tee -a "$log"
+                echo "::endgroup::"
+                if [[ -s "$b/out/rom.bin" ]]; then ok="$v $plat"; break 2; fi
+                echo "::warning::$name failed with $img ($plat)"
+              done
             done
             if [[ -z "$ok" ]]; then
               echo "::error::$name did not build. First errors:"
