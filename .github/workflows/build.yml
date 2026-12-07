@@ -1,0 +1,116 @@
+name: Build SGDK ROM
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+    paths-ignore: ['**.md', '**.txt', 'LICENSE*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      project_dir:
+        description: 'Build only this folder (repo-relative). Blank = auto-detect all.'
+        required: false
+        type: string
+        default: ''
+      project_zip:
+        description: 'Build only the project(s) inside this ZIP (repo-relative). Blank = auto-detect.'
+        required: false
+        type: string
+        default: ''
+      build_type:
+        description: 'SGDK build target'
+        required: false
+        type: choice
+        options: [release, debug]
+        default: release
+      sgdk_image:
+        description: 'SGDK Docker image (e.g. hldtux/docker-sgdk:v2.11, ghcr.io/rhargreaves/docker-sgdk:v2.00)'
+        required: false
+        type: string
+        default: 'hldtux/docker-sgdk:v2.11'
+      make_args:
+        description: 'Extra make args placed before the build type, e.g. "clean"'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: 'Also publish the zips as a GitHub pre-release (manual runs only)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sgdk-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  DEFAULT_SGDK_IMAGE: hldtux/docker-sgdk:v2.11
+
+jobs:
+  discover:
+    name: Discover SGDK projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      count: ${{ steps.find.outputs.count }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Find projects (folders and ZIP archives)
+        id: find
+        shell: bash
+        env:
+          IN_DIR: ${{ inputs.project_dir }}
+          IN_ZIP: ${{ inputs.project_zip }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, tempfile, zipfile
+          from pathlib import PurePosixPath
+
+          IN_DIR = os.environ.get("IN_DIR", "").strip().strip("/")
+          IN_ZIP = os.environ.get("IN_ZIP", "").strip().lstrip("./")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "repo").split("/")[-1]
+
+          SKIP = {".git", ".github", "out", "dist", "node_modules", "__MACOSX",
+                  "_sgdk_project", "backups", "backup"}
+
+          def classify(read_dir):
+              """read_dir(rel) -> (subdirs, files) for rel path under the candidate."""
+              try:
+                  subdirs, files = read_dir("src")
+              except FileNotFoundError:
+                  return False
+              if not any(f.lower().endswith((".c", ".s", ".asm")) for f in files):
+                  return False
+              if not any(f.lower().endswith(".c") for f in files):
+                  return False
+              try:
+                  _, inc = read_dir("inc")
+                  if "genesis.h" in inc:
+                      return False
+              except FileNotFoundError:
+                  pass
+              signals = 0
+              try:
+                  _, rf = read_dir("res")
+                  signals += any(f.lower().endswith(".res") for f in rf)
+              except FileNotFoundError:
+                  pass
+              try:
+                  _, top = read_dir(".")
+                  top_l = {f.lower() for f in top}
+                  signals += bool(top_l & {"makefile.gen", "makefile"})
+                  signals += any(f.lower().endswith(".res") for f in top)
+              except FileNotFoundError:
+                  pass
+              signals += bool(read_dir.has_genesis_include())
+              return signals > 0
+
+          def make_fs_reader(root):
+              def read_dir(rel):
